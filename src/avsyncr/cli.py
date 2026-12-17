@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .analysis import analyze
@@ -21,8 +22,16 @@ def print_verification(result: dict) -> None:
         print(f"  {int(minutes):02d}:{seconds:06.3f} off by {item['residual_ms']:+.1f} ms")
 
 
+def package_version() -> str:
+    try:
+        return version("avsyncr")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="avsyncr", description="Measure, verify, and prepare audio sync between two releases.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {package_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("analyze", help="Compare two MKVs")
     inspect.add_argument("reference", type=Path)

@@ -1,0 +1,115 @@
+name: Release
+
+# Push a tag like 0.1.0 to build bundles and publish a GitHub Release.
+# Run it by hand (Actions > Release > Run workflow) to build the bundles as
+# workflow artifacts without publishing anything.
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install FFmpeg and MKVToolNix
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg mkvtoolnix
+      - name: Check tag matches pyproject version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(uv run --no-project python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match pyproject version $version"
+            exit 1
+          fi
+      - run: uv sync --locked
+      - run: uv run python -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          # Oldest supported Ubuntu runner, so the bundle runs on older glibc.
+          - os: ubuntu-22.04
+            platform: linux-x64
+          - os: macos-latest
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --no-dev
+      - name: Build bundle
+        run: >
+          uv run --with pyinstaller pyinstaller packaging/entry.py
+          --name avsyncr --onedir --console --noconfirm --clean
+          --copy-metadata avsyncr
+      - name: Check the bundle starts
+        run: dist/avsyncr/avsyncr --version
+      - name: Check the bundle analyzes a sample (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          work=$(mktemp -d)
+          ffmpeg -nostdin -v error -f lavfi -i "testsrc2=s=160x90:r=24:d=15,noise=alls=100:allf=t+u:all_seed=11" \
+            -f lavfi -i "anoisesrc=sample_rate=48000:duration=15:seed=5" \
+            -metadata:s:a:0 language=jpn -c:v libx264 -preset ultrafast -c:a flac "$work/reference.mkv"
+          ffmpeg -nostdin -v error -i "$work/reference.mkv" -f lavfi -i "anoisesrc=sample_rate=48000:duration=15:seed=19" \
+            -map 0:v -map 0:a -map 1:a -c:v copy -c:a:0 aac -c:a:1 ac3 -metadata:s:a:1 language=eng \
+            -output_ts_offset 0.275 "$work/donor.mkv"
+          dist/avsyncr/avsyncr analyze "$work/reference.mkv" "$work/donor.mkv" --skip-verify --quiet
+      - name: Archive
+        run: |
+          version=$(dist/avsyncr/avsyncr --version | cut -d' ' -f2)
+          name="avsyncr-$version-${{ matrix.platform }}"
+          mv dist/avsyncr "dist/$name"
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avsyncr-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: bundles
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd bundles
+          sha256sum * > SHA256SUMS.txt
+          # Attach to a release made in the GitHub UI, or create one.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" * --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" * --verify-tag --generate-notes
+          fi

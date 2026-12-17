@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -11,6 +12,8 @@ import numpy as np
 
 
 def run(*args: str, cwd: Path | None = None) -> bytes:
+    if not shutil.which(args[0]):
+        raise ValueError(f"{args[0]} was not found on PATH. Install it and try again.")
     result = subprocess.run(args, capture_output=True, cwd=cwd)
     if result.returncode:
         message = result.stderr or result.stdout

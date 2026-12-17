@@ -11,16 +11,25 @@ tracks it can also write an edited standalone audio file.
 AVSyncr never muxes your final file. You do that in MKVToolNix with the reported
 delay.
 
+## Install
+
+Download the bundle for your system from
+[Releases](https://github.com/jessielw/AVSyncr/releases), extract it, and run
+`avsyncr` from the extracted folder. No Python needed. On macOS, clear the
+download quarantine first: `xattr -dr com.apple.quarantine avsyncr-*`.
+
+The bundle does not include FFmpeg or MKVToolNix. Install them separately (see
+below). Examples in this README use `uv run avsyncr`; with a bundle, run
+`avsyncr` directly.
+
+To run from source instead, install Python 3.13 and
+[uv](https://docs.astral.sh/uv/), then run `uv sync`.
+
 ## Requirements
 
-- Python 3.13 and [uv](https://docs.astral.sh/uv/)
 - FFmpeg and FFprobe on PATH
 - MKVToolNix (`mkvmerge`) on PATH for verification
 - eac3to and `mkvextract` on PATH only for physical AC-3/E-AC-3 edits
-
-```powershell
-uv sync
-```
 
 ## Quick start
 
@@ -196,3 +205,13 @@ Source layout (`src/avsyncr/`):
 | `verify.py` | MKVToolNix test mux and re-measurement |
 | `prepare.py` | Physical edits with eac3to or FLAC |
 | `batch.py` | Season pairing and batch reports |
+
+### Releasing
+
+1. Bump `version` in `pyproject.toml`, run `uv lock`, and commit.
+2. Tag and push: `git tag 0.2.0`, then `git push origin 0.2.0`.
+
+The Release workflow runs the tests, builds Windows, Linux, and macOS bundles
+with PyInstaller, and attaches them to the GitHub Release for that tag. It
+fails if the tag does not match the `pyproject.toml` version. Run it by hand
+from the Actions tab to build bundles without publishing.
