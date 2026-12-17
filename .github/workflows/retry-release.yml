@@ -1,0 +1,44 @@
+name: Retry Release
+
+# GitHub cannot retry a job that never got a runner (macOS arm64 runners are
+# sometimes out of capacity). Re-run the failed jobs of a Release run when
+# that happened, up to three attempts in total. Real test or build failures,
+# which did get a runner, are left alone.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          stranded=""
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | select((.runner_id // 0) == 0) | "\(.id)\t\(.name)"')
+          while IFS=$'\t' read -r id name; do
+            [ -n "$id" ] || continue
+            if gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' | grep -q "was not acquired by Runner"; then
+              stranded="${stranded:+$stranded, }$name"
+            fi
+          done <<< "$jobs"
+          if [ -z "$stranded" ]; then
+            echo "No job was stranded without a runner; not retrying."
+            exit 0
+          fi
+          echo "Never got a runner: $stranded. Re-running failed jobs (attempt $((ATTEMPT + 1)))."
+          gh run rerun "$RUN_ID" --failed

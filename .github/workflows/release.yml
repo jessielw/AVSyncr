@@ -61,8 +61,12 @@ jobs:
       - name: Check the bundle analyzes a sample (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          # Ubuntu 22.04 ships FFmpeg 4.4; avsyncr needs 5.1 or newer.
           work=$(mktemp -d)
+          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            | tar -xJ -C "$work" --strip-components=1
+          export PATH="$work/bin:$PATH"
+          ffmpeg -version | head -1
           ffmpeg -nostdin -v error -f lavfi -i "testsrc2=s=160x90:r=24:d=15,noise=alls=100:allf=t+u:all_seed=11" \
             -f lavfi -i "anoisesrc=sample_rate=48000:duration=15:seed=5" \
             -metadata:s:a:0 language=jpn -c:v libx264 -preset ultrafast -c:a flac "$work/reference.mkv"

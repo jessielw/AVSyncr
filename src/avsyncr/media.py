@@ -1,6 +1,8 @@
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,10 +13,26 @@ from threading import Event, Thread
 import numpy as np
 
 
+def child_env() -> dict[str, str] | None:
+    """Environment for external tools, without a frozen bundle's library path."""
+    if not getattr(sys, "frozen", False):
+        return None
+    env = dict(os.environ)
+    # PyInstaller points the loader at its bundled libraries and keeps the
+    # original value; ffmpeg and mkvmerge must use the system libraries.
+    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        original = env.pop(f"{key}_ORIG", None)
+        if original is None:
+            env.pop(key, None)
+        else:
+            env[key] = original
+    return env
+
+
 def run(*args: str, cwd: Path | None = None) -> bytes:
     if not shutil.which(args[0]):
         raise ValueError(f"{args[0]} was not found on PATH. Install it and try again.")
-    result = subprocess.run(args, capture_output=True, cwd=cwd)
+    result = subprocess.run(args, capture_output=True, cwd=cwd, env=child_env())
     if result.returncode:
         message = result.stderr or result.stdout
         raise ValueError(f"{args[0]}: {message.decode(errors='replace').strip()}")

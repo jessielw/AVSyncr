@@ -15,7 +15,7 @@ SPACING = 10.
 
 def mkvmerge(*args: str) -> None:
     # mkvmerge exits with 1 for warnings and 2 for errors.
-    result = subprocess.run(["mkvmerge", *args], capture_output=True)
+    result = subprocess.run(["mkvmerge", *args], capture_output=True, env=media.child_env())
     if result.returncode > 1:
         message = (result.stdout or result.stderr).decode(errors="replace").strip()
         raise ValueError(f"mkvmerge: {message}")

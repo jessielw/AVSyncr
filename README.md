@@ -27,7 +27,7 @@ To run from source instead, install Python 3.13 and
 
 ## Requirements
 
-- FFmpeg and FFprobe on PATH
+- FFmpeg and FFprobe 5.1 or newer on PATH
 - MKVToolNix (`mkvmerge`) on PATH for verification
 - eac3to and `mkvextract` on PATH only for physical AC-3/E-AC-3 edits
 
