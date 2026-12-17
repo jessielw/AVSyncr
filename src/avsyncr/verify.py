@@ -24,7 +24,7 @@ def mkvmerge(*args: str) -> None:
 def test_mux(source: Path, track_id: int | None, delay_ms: int, channel: int,
              channels: int) -> media.Audio | str:
     """Return the muxed track's audio, or the reason it could not be read."""
-    with tempfile.TemporaryDirectory(prefix="audio-sync-verify-") as folder:
+    with tempfile.TemporaryDirectory(prefix="avsyncr-verify-") as folder:
         output = Path(folder) / "verify.mka"
         tid = 0 if track_id is None else track_id
         selection = [] if track_id is None else ["--audio-tracks", str(track_id)]

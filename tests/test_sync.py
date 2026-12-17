@@ -9,11 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
-from audio_video_sync import media
-from audio_video_sync.analysis import analyze, classify, refine_jump
-from audio_video_sync.batch import batch, choose, episode_of, index_episodes
-from audio_video_sync.prepare import prepare
-from audio_video_sync.verify import verify
+from avsyncr import media
+from avsyncr.analysis import analyze, classify, refine_jump
+from avsyncr.batch import batch, choose, episode_of, index_episodes
+from avsyncr.prepare import prepare
+from avsyncr.verify import verify
 
 
 def ffmpeg(*args):
@@ -223,7 +223,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_progress_keeps_json_stdout_clean(self):
         donor = self.donor("progress")
-        command = [sys.executable, "-c", "from audio_video_sync import main; main()",
+        command = [sys.executable, "-c", "from avsyncr import main; main()",
                    "analyze", str(self.base), str(donor), "--json"]
         result = subprocess.run(command, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout)["status"], "ready")

@@ -1,5 +1,5 @@
 [project]
-name = "audio-video-sync"
+name = "avsyncr"
 version = "0.1.0"
 description = "Measure, verify, and prepare audio sync between two releases of the same video"
 readme = "README.md"
@@ -17,7 +17,7 @@ dependencies = [
 Repository = "https://github.com/jessielw/AVSyncr"
 
 [project.scripts]
-audio-video-sync = "audio_video_sync.cli:main"
+avsyncr = "avsyncr.cli:main"
 
 [project.optional-dependencies]
 compare = [

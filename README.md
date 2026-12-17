@@ -25,7 +25,7 @@ uv sync
 ## Quick start
 
 ```powershell
-uv run audio-video-sync analyze "remux.mkv" "web.mkv"
+uv run avsyncr analyze "remux.mkv" "web.mkv"
 ```
 
 Example output (shortened):
@@ -91,7 +91,7 @@ result goes to review.
 ### `analyze`
 
 ```powershell
-uv run audio-video-sync analyze REFERENCE.mkv DONOR.mkv [options]
+uv run avsyncr analyze REFERENCE.mkv DONOR.mkv [options]
 ```
 
 | Option | Effect |
@@ -113,7 +113,7 @@ Stream indexes are absolute, as listed by
 ### `batch`
 
 ```powershell
-uv run audio-video-sync batch "blu-ray-season" "web-season"
+uv run avsyncr batch "blu-ray-season" "web-season"
 ```
 
 Pairs the MKVs in two folders by episode number and analyzes each pair.
@@ -137,9 +137,9 @@ For a physical edit, analyze with `--physical`, then run `prepare` on the
 report:
 
 ```powershell
-uv run audio-video-sync analyze "remux.mkv" "web.mkv" --physical --json |
+uv run avsyncr analyze "remux.mkv" "web.mkv" --physical --json |
     Set-Content -Encoding utf8 "report.json"
-uv run audio-video-sync prepare "report.json" --output "english.ac3"
+uv run avsyncr prepare "report.json" --output "english.ac3"
 ```
 
 - **AC-3 / E-AC-3:** whole 32 ms frames are added or removed with eac3to. Every
@@ -173,7 +173,7 @@ input, or preparation errors.
 
 ```powershell
 uv sync --extra compare
-$env:AVSYNC_REFERENCE = "remux.mkv"; $env:AVSYNC_DONOR = "web.mkv"
+$env:AVSYNCR_REFERENCE = "remux.mkv"; $env:AVSYNCR_DONOR = "web.mkv"
 uv run vsview tools/compare.vpy
 ```
 
@@ -186,7 +186,7 @@ uv run python -m unittest discover -s tests -v
 The integration tests build small synthetic MKVs with FFmpeg. Tests that need
 eac3to or MKVToolNix are skipped when those tools are missing.
 
-Source layout (`src/audio_video_sync/`):
+Source layout (`src/avsyncr/`):
 
 | Module | Role |
 |---|---|

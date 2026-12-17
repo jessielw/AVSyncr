@@ -73,7 +73,7 @@ def decode(path: Path, video_index: int | None, audio_indices: list[int], channe
            interval: tuple[float, float] | None = None,
            source_start: float | None = None) -> Decoded:
     # Separate PCM outputs share the same input and original PTS as the frame pipe.
-    with tempfile.TemporaryDirectory(prefix="audio-sync-decode-") as folder:
+    with tempfile.TemporaryDirectory(prefix="avsyncr-decode-") as folder:
         if interval is not None:
             if source_start is None:
                 source_start = float(probe(path)["format"].get("start_time", 0))

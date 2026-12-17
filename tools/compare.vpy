@@ -2,8 +2,8 @@
 
 Set the two paths, then open this script in vsview:
 
-    $env:AVSYNC_REFERENCE = "D:\\path\\to\\remux.mkv"
-    $env:AVSYNC_DONOR = "D:\\path\\to\\web.mkv"
+    $env:AVSYNCR_REFERENCE = "D:\\path\\to\\remux.mkv"
+    $env:AVSYNCR_DONOR = "D:\\path\\to\\web.mkv"
     uv run --extra compare vsview tools/compare.vpy
 
 With vspipe, pass them as arguments instead: -a reference=... -a donor=...
@@ -17,9 +17,9 @@ core = vs.core
 
 
 def source_path(name: str) -> str:
-    path = globals().get(name) or os.environ.get(f"AVSYNC_{name.upper()}")
+    path = globals().get(name) or os.environ.get(f"AVSYNCR_{name.upper()}")
     if not path:
-        raise ValueError(f"Set AVSYNC_{name.upper()} or pass -a {name}=PATH")
+        raise ValueError(f"Set AVSYNCR_{name.upper()} or pass -a {name}=PATH")
     return path
 
 

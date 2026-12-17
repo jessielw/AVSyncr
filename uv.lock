@@ -21,7 +21,7 @@ wheels = [
 ]
 
 [[package]]
-name = "audio-video-sync"
+name = "avsyncr"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

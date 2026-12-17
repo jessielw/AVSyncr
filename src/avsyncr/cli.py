@@ -22,7 +22,7 @@ def print_verification(result: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Measure sync and prepare a donor audio track.")
+    parser = argparse.ArgumentParser(prog="avsyncr", description="Measure, verify, and prepare audio sync between two releases.")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("analyze", help="Compare two MKVs")
     inspect.add_argument("reference", type=Path)
@@ -66,7 +66,7 @@ def main() -> None:
         else:
             result = prepare(args.report.resolve(), args.output.resolve())
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-        print(f"audio-video-sync: {error}", file=sys.stderr)
+        print(f"avsyncr: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     if args.json:
         print(json.dumps(result, indent=2, allow_nan=False))

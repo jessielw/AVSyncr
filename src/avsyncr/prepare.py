@@ -106,7 +106,7 @@ def prepare(report_path: Path, output: Path) -> dict:
         raise ValueError(f"Output must use the .{action['extension']} extension")
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
-    with tempfile.TemporaryDirectory(prefix="audio-sync-", dir=output.parent) as folder:
+    with tempfile.TemporaryDirectory(prefix="avsyncr-", dir=output.parent) as folder:
         root = Path(folder)
         edited = root / output.name
         if method == "eac3to":
