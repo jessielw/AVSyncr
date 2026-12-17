@@ -1,0 +1,30 @@
+[project]
+name = "audio-video-sync"
+version = "0.1.0"
+description = "Measure, verify, and prepare audio sync between two releases of the same video"
+readme = "README.md"
+authors = [
+    { name = "jessielw", email = "jessielw4049@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.5.5",
+    "rapidfuzz>=4.0.0",
+    "scipy>=1.18.1",
+]
+
+[project.urls]
+Repository = "https://github.com/jessielw/AVSyncr"
+
+[project.scripts]
+audio-video-sync = "audio_video_sync.cli:main"
+
+[project.optional-dependencies]
+compare = [
+    "vapoursynth>=82",
+    "vsview>=0.16.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.17,<0.14.0"]
+build-backend = "uv_build"
