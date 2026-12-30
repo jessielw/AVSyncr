@@ -52,6 +52,11 @@ In MKVToolNix, add the reference remux, then add the donor MKV, keep only its
 English audio track, and enter the recommended `delay_ms` (here -5049) in
 the track's delay field.
 
+If you extract the track to a raw file first (`.eac3`, `.ac3`, `.aac`), use the
+extracted delay instead: `Extracted ms` in `batch`, `extracted_delay_ms` in JSON.
+Extraction drops the track's start offset, so the two values can differ. It does
+not apply to files written by `prepare`.
+
 A positive delay makes the donor audio play later. A negative delay advances it.
 
 ## How it works
@@ -68,7 +73,8 @@ A positive delay makes the donor audio play later. A negative delay advances it.
    last windows never are.
 4. **Dub check.** Short windows of the donor comparison track are matched in the
    donor dub using shared sound effects. This catches a dub that is timed
-   differently from the donor's own original-language track.
+   differently from the donor's own original-language track. When these windows
+   are too few or disagree, the two tracks are compared every second instead.
 5. **Picture check.** Short video seeks spread across the episode confirm the
    offset against the picture. If they are inconclusive, the whole video is
    decoded.
@@ -79,11 +85,21 @@ A positive delay makes the donor audio play later. A negative delay advances it.
 Only an episode that passes all of these is marked `ready`. Anything else
 is `needs_review`, with the reason and timestamps to check.
 
+A dub that shifts slightly inside itself is `ready (minor shifts)` when every
+repeated shift is within 25 ms and the test mux passes at that tolerance. In JSON
+its status is `ready` and it has a `minor_shifts` entry. It is not accepted with
+`--skip-verify` or `--physical`.
+
+A `needs_review` result still gives an estimated delay when there is enough
+evidence for one. `batch` marks it with `~`, as in `~-149`, and shows how many
+matched sounds fit it, plus any other delay that fits a sizeable share. Use it as
+a starting point and check it by ear.
+
 ### Verification results
 
 | Status | Meaning |
 |---|---|
-| `passed` | At least 80% of matched windows sit within 10 ms, spread across the episode |
+| `passed` | At least 80% of matched windows sit within 10 ms (25 ms for minor shifts), spread across the episode |
 | `failed` | Some windows are off. The result goes to review with the times listed |
 | `inconclusive` | Too few shared sounds between the tracks to judge |
 | `skipped` | `mkvmerge` missing, or `--skip-verify` given |
@@ -126,6 +142,22 @@ uv run avsyncr batch "blu-ray-season" "web-season"
 ```
 
 Pairs the MKVs in two folders by episode number and analyzes each pair.
+
+| Option | Effect |
+|---|---|
+| `--jobs N` | Analyze N episodes at the same time (default 1). Helps with files on a fast local disk. On a network drive it can save nothing, because the episodes share the same bandwidth |
+| `--save FILE.json` | Also write the JSON report to a file, replacing an existing one |
+| `--interactive` | Ask which file to use when several look alike |
+
+The `analyze` options also work here.
+
+| Column | Meaning |
+|---|---|
+| `Delay ms` | Delay for the track inside the donor MKV. Enter it in MKVToolNix |
+| `Extracted ms` | Delay for the same track saved as its own raw file |
+| `Verify` | Test mux result |
+
+Picture and audio measurements for each episode are in the `--json` report.
 
 - Reads `S01E02`, `1x02`, `E05`, `Episode 5`, and `Show - 05`. Season-less
   numbers take the season when both folders hold only one.

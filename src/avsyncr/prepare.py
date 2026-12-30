@@ -15,7 +15,7 @@ def quiet_lead(path: Path, index: int, samples: int) -> bool:
     raw = media.run("ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
                     "-map", f"0:{index}", "-af", f"atrim=end_sample={samples}",
                     "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1")
-    return bool(raw) and np.max(abs(np.frombuffer(raw, dtype="<f4"))) <= .001
+    return bool(raw) and bool(np.max(abs(np.frombuffer(raw, dtype="<f4"))) <= .001)
 
 
 def recipe(path: Path, track: dict, timestamps: list[float], delay: int) -> tuple[dict | None, str]:

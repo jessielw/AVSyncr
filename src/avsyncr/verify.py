@@ -8,7 +8,7 @@ import numpy as np
 
 from . import media
 
-# Share of matched windows that must sit within STABLE of the reference.
+# Share of matched windows that must sit within the tolerance of the reference.
 INLIER_SHARE = .8
 SPACING = 10.
 
@@ -35,9 +35,10 @@ def test_mux(source: Path, track_id: int | None, delay_ms: int, channel: int,
     return decoded.audio.get(0) or "; ".join(decoded.audio_issues.values())
 
 
-def measure(reference: media.Audio, synced: media.Audio) -> dict:
+def measure(reference: media.Audio, synced: media.Audio, tolerance: float | None = None) -> dict:
     from .analysis import STABLE, audio_match, coverage
 
+    tolerance = STABLE if tolerance is None else tolerance
     samples, origin = reference
     start, end = origin, origin + len(samples) / media.RATE
     duration = end - start
@@ -55,12 +56,13 @@ def measure(reference: media.Audio, synced: media.Audio) -> dict:
                 best = (center + offset, match)
         if best is not None:
             found.append((best[0], best[1][0]))
-    result = {"checked_windows": len(centers), "matched_windows": len(found)}
+    result = {"checked_windows": len(centers), "matched_windows": len(found),
+              "tolerance_ms": round(tolerance * 1000)}
     if not found:
         return {"status": "inconclusive", **result,
                 "reason": "No shared sounds between the reference and the synced track."}
     times, lags = np.array(found).T
-    inlier = abs(lags) <= STABLE
+    inlier = abs(lags) <= tolerance
     result.update(inliers=int(inlier.sum()), median_residual_ms=round(float(np.median(lags)) * 1000, 2))
     if not coverage(times, start, end):
         return {"status": "inconclusive", **result,
@@ -74,7 +76,7 @@ def measure(reference: media.Audio, synced: media.Audio) -> dict:
 
 
 def verify(reference: media.Audio | None, source: Path, track_id: int | None, delay_ms: int,
-           channel: int, channels: int) -> dict:
+           channel: int, channels: int, tolerance: float | None = None) -> dict:
     if reference is None:
         return {"status": "skipped", "reason": "No reference comparison audio to measure against."}
     if not shutil.which("mkvmerge"):
@@ -85,4 +87,4 @@ def verify(reference: media.Audio | None, source: Path, track_id: int | None, de
         return {"status": "error", "reason": str(error)}
     if isinstance(synced, str):
         return {"status": "error", "reason": synced or "The test mux has no decodable audio."}
-    return {"delay_ms": delay_ms, **measure(reference, synced)}
+    return {"delay_ms": delay_ms, **measure(reference, synced, tolerance)}
