@@ -1,5 +1,7 @@
+import os
 import shutil
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
@@ -10,6 +12,11 @@ from . import media
 
 SEARCH = 30
 STABLE = .010
+# The dense dub scan needs this many matches, and this share of them on one lag.
+DENSE_HITS = 30
+DENSE_SHARE = .9
+# Shifts inside the selected track up to this size are too small to notice.
+MINOR_SHIFT = .025
 
 
 def language(track: dict) -> str:
@@ -166,6 +173,100 @@ def classify(times: np.ndarray, lags: np.ndarray) -> tuple[str, dict]:
     return "ambiguous", {}
 
 
+def dominant_lags(times: np.ndarray, lags: np.ndarray) -> list[dict]:
+    """Group lags that agree within STABLE, largest group first."""
+    groups = []
+    left = np.ones(len(lags), dtype=bool)
+    while left.any():
+        near = left & (abs(lags[:, None] - lags[None, :]) <= STABLE)
+        members = near[int(np.argmax(near.sum(axis=1)))]
+        groups.append({"lag_ms": float(np.median(lags[members])) * 1000,
+                       "share": float(members.mean()), "matches": int(members.sum()),
+                       "times_s": [float(t) for t in times[members]]})
+        left &= ~members
+    return groups
+
+
+def spread_times(times: list[float], count: int = 3) -> list[float]:
+    """Pick a few times spread over the list, so examples are not all from one scene."""
+    keep = np.unique(np.linspace(0, len(times) - 1, count, dtype=int))
+    return [times[i] for i in keep]
+
+
+def summarize_dense(times: np.ndarray, lags: np.ndarray, start: float, end: float) -> dict | None:
+    """Classify a dense scan, or return None when it has too little evidence."""
+    if len(times) < DENSE_HITS or not coverage(times, start, end):
+        return None
+    groups = dominant_lags(times, lags)
+    main = groups[0]
+    # Each part of the episode must agree, so a short shifted section cannot hide
+    # behind a large overall majority.
+    section = np.minimum(((times - start) / (end - start) * 12).astype(int), 11)
+    center = main["lag_ms"] / 1000
+
+    def steady(limit: float) -> bool:
+        return all(abs(np.median(lags[section == part]) - center) <= limit
+                   for part in range(12) if (section == part).sum() >= 3)
+
+    constant = (main["share"] >= DENSE_SHARE and steady(STABLE)
+                and coverage(np.array(main["times_s"]), start, end))
+    # Single matches can be false, but a lag seen three times is a real shift.
+    largest = max(abs(group["lag_ms"] / 1000 - center) for group in groups if group["matches"] >= 3)
+    close = abs(lags - center) <= MINOR_SHIFT
+    minor = (not constant and largest <= MINOR_SHIFT and close.mean() >= .95
+             and steady(MINOR_SHIFT) and coverage(times[close], start, end))
+    kind = "constant" if constant else "minor_shifts" if minor else "ambiguous"
+    result = {"type": kind, "dense_matches": len(times),
+              "lag_ms": main["lag_ms"], "share": round(main["share"], 3)}
+    if minor:
+        result["largest_shift_ms"] = round(largest * 1000, 1)
+    others = [group for group in groups[1:] if group["share"] >= .05]
+    if not constant and others:
+        result["alternatives"] = [{"lag_ms": group["lag_ms"], "share": round(group["share"], 3),
+                                   "donor_times_s": spread_times(group["times_s"])} for group in others[:3]]
+    return result
+
+
+def dense_dub_scan(shared, dub) -> dict | None:
+    """Compare the donor's own two tracks every second instead of every 20."""
+    samples, start = shared
+    end = start + len(samples) / media.RATE
+    centers = np.arange(start + 1, end - 1, 1.)
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        found = list(pool.map(lambda at: audio_match(shared, dub, at, 1., search=.30, dub_check=True),
+                              centers))
+    hits = [(at, match[0]) for at, match in zip(centers, found) if match is not None]
+    if not hits:
+        return None
+    return summarize_dense(*np.array(hits).T, start, end)
+
+
+def estimate_review_delay(report: dict, rows: list[dict]) -> None:
+    """Attach the best-supported delay to a result that needs review."""
+    audio, dub = report["findings"]["audio"], report["findings"]["dub"]
+    if "lag_ms" in audio:
+        lag, share = audio["lag_ms"], 1.
+    else:
+        seen = [(row["reference_pts_s"], row["audio"]["lag_ms"] / 1000)
+                for row in rows if row["audio"] is not None]
+        if len(seen) < 3:
+            return
+        main = dominant_lags(*np.array(seen).T)[0]
+        lag, share = main["lag_ms"], main["share"]
+    if "lag_ms" not in dub and dub["type"] in {"timing_jumps", "drift", "ambiguous"}:
+        seen = [(row["reference_pts_s"], row["dub"]["lag_ms"] / 1000)
+                for row in rows if row["dub"] is not None]
+        main = dominant_lags(*np.array(seen).T)[0]
+        dub = {"lag_ms": main["lag_ms"], "share": main["share"]}
+    report["candidate_delay_ms"] = round(-(lag + dub.get("lag_ms", 0.)))
+    report["estimate"] = {"share": round(min(share, dub.get("share", 1.)), 3),
+                          "dub_checked": "lag_ms" in dub,
+                          "alternatives": [{"delay_ms": round(-(lag + other["lag_ms"])),
+                                            "share": other["share"],
+                                            "donor_times_s": other["donor_times_s"]}
+                                           for other in dub.get("alternatives", [])]}
+
+
 def decode_progress(label: str, info: dict, emit: Callable[[str], None] | None):
     if emit is None:
         return None
@@ -184,13 +285,22 @@ def decode_progress(label: str, info: dict, emit: Callable[[str], None] | None):
 
 def check_lead_in(report: dict, donor: Path, emit: Callable[[str], None] | None) -> None:
     delay = report["candidate_delay_ms"]
-    if delay >= 0:
-        return
     if emit is not None:
         emit("Checking the first donor audio packet")
     first = media.first_packet_ms(donor, report["track"]["index"])
+    # A raw extracted track starts at zero, so it loses the container's start offset.
+    report["extracted_delay_ms"] = None if first is None else round(delay + first)
+    if delay >= 0:
+        return
     shifted = None if first is None else round(first + delay, 6)
-    report["lead_in"] = {"first_packet_ms": first, "shifted_first_packet_ms": shifted}
+    lead = report["lead_in"] = {"first_packet_ms": first, "shifted_first_packet_ms": shifted}
+    if shifted is not None and shifted < 0:
+        from .prepare import quiet_lead
+        if emit is not None:
+            emit("Checking whether the dropped lead-in is silent")
+        lead["dropped_ms"] = round(-shifted, 1)
+        lead["quiet"] = quiet_lead(donor, report["track"]["index"],
+                                   round(-shifted / 1000 * int(report["track"]["sample_rate"])))
 
 
 def match_window(decoded: list[media.Decoded], center: float, width: float,
@@ -267,13 +377,13 @@ def sample_video(rows: list[dict], decode_source, expected: float, start: float,
 
 
 def run_verification(report: dict, reference_audio, source: Path, track_id: int | None,
-                     channel: int, channels: int, emit) -> None:
+                     channel: int, channels: int, emit, tolerance: float = STABLE) -> None:
     from .verify import verify
 
     if emit is not None:
         emit("Verifying with an MKVToolNix test mux")
     result = verify(reference_audio, source, track_id, report["candidate_delay_ms"],
-                    channel, channels)
+                    channel, channels, tolerance)
     report["verification"] = result
     if result["status"] == "failed":
         message = ("The test mux is off from the reference at some windows. "
@@ -500,6 +610,15 @@ def analyze(reference: Path, donor: Path, args, emit: Callable[[str], None] | No
                                         expected=expected)
                     row["video"] = {"lag_ms": match[0] * 1000, "score": match[1]} if match else None
         findings = identify_findings(rows, start, end, quick=False)
+        if (pair and target["index"] != comparison[1]
+                and findings["dub"]["type"] in {"ambiguous", "insufficient"}):
+            tracks_to_scan = [decoded[1].audio.get(index) for index in (comparison[1], target["index"])]
+            if None not in tracks_to_scan:
+                if emit is not None:
+                    emit("Checking the selected track against the comparison track every second")
+                dense = dense_dub_scan(*tracks_to_scan)
+                if dense is not None:
+                    findings["dub"] = {"matched_windows": findings["dub"]["matched_windows"], **dense}
         audio_finding, video_finding = (findings[k] for k in ("audio", "video"))
         if audio_finding["type"] == "timing_jumps":
             anchors = [item.audio[index] for item, index in zip(decoded, comparison)]
@@ -545,9 +664,35 @@ def analyze(reference: Path, donor: Path, args, emit: Callable[[str], None] | No
             report["candidate_delay_ms"] = round(-v["lag_ms"])
             report["reason"] = "Picture-only candidate. Verify that the selected track follows the donor picture."
             check_lead_in(report, donor, emit)
+        elif pair and not report.get("content_mismatch"):
+            estimate_review_delay(report, rows)
+            if "candidate_delay_ms" in report:
+                check_lead_in(report, donor, emit)
         return report
-    if dub["type"] in {"timing_jumps", "drift", "ambiguous"}:
+    if dub["type"] in {"timing_jumps", "drift", "ambiguous", "minor_shifts"}:
+        minor = dub["type"] == "minor_shifts"
         report["reason"] = "The selected track does not follow the comparison track by a constant offset."
+        report["audio_lag_beyond_picture_ms"] = a["lag_ms"] - v["lag_ms"]
+        estimate_review_delay(report, rows)
+        check_lead_in(report, donor, emit)
+        if verify_wanted:
+            run_verification(report, reference_anchor(), donor, donor_track_id(), args.channel,
+                             target["channels"], emit, MINOR_SHIFT if minor else STABLE)
+        # A minor shift is only accepted with proof from the test mux.
+        if minor and not args.physical and report.get("verification", {}).get("status") == "passed":
+            lead = report.get("lead_in")
+            if lead and lead["shifted_first_packet_ms"] is None:
+                report["reason"] = "Could not determine the first donor audio packet timestamp."
+                return report
+            if lead and lead["shifted_first_packet_ms"] < 0:
+                lead["accepted"] = "silent" if lead["quiet"] else "verified"
+            del report["reason"]
+            report["status"] = "ready"
+            report["minor_shifts"] = {"largest_ms": dub["largest_shift_ms"],
+                                      "share": round(1 - dub["share"], 3)}
+            report["recommendation"] = {"method": "timestamp",
+                                        "delay_ms": report["candidate_delay_ms"],
+                                        "input": str(donor), "stream_index": target["index"]}
         return report
     delay = round(-(a["lag_ms"] + dub.get("lag_ms", 0.)))
     report["candidate_delay_ms"] = delay
@@ -562,6 +707,7 @@ def analyze(reference: Path, donor: Path, args, emit: Callable[[str], None] | No
         ]
         report["reason"] = ("Audio and picture disagree. In the donor MKV, compare the same "
                             "sound effects in the selected track and the comparison track.")
+        estimate_review_delay(report, rows)
         return report
     if args.physical:
         from .prepare import recipe
@@ -590,13 +736,7 @@ def analyze(reference: Path, donor: Path, args, emit: Callable[[str], None] | No
             # MKVToolNix drops whole packets that land before zero. That audio plays
             # before the reference starts, so losing it is fine when it is silent or
             # when the test mux confirms the rest lines up.
-            from .prepare import quiet_lead
             lead = report["lead_in"]
-            lead["dropped_ms"] = round(-shifted, 1)
-            if emit is not None:
-                emit("Checking whether the dropped lead-in is silent")
-            lead["quiet"] = quiet_lead(donor, target["index"],
-                                       round(-shifted / 1000 * int(target["sample_rate"])))
             if verify_wanted:
                 run_verification(report, reference_anchor(), donor, donor_track_id(), args.channel,
                                  target["channels"], emit)

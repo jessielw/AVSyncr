@@ -1,6 +1,7 @@
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import mean
 
@@ -118,12 +119,33 @@ def duration_gap(reference: Path, donor: Path) -> str | None:
     return None
 
 
+def analyze_pair(entry: dict, picks: dict[str, Path], args, emit) -> None:
+    name = entry["episode"]
+    # Lines from parallel episodes mix, so each one names its episode.
+    if emit is not None and getattr(args, "jobs", 1) > 1:
+        def report_progress(message):
+            emit(f"{name}: {message}")
+    else:
+        report_progress = emit
+    try:
+        gap = duration_gap(picks["reference"], picks["donor"])
+        if gap:
+            entry.update(status="mismatch", reason=gap)
+            return
+        if emit is not None:
+            emit(f"Analyzing {name}")
+        result = analyze(picks["reference"], picks["donor"], args, emit=report_progress)
+        entry.update(status=result["status"], report=result)
+    except (OSError, ValueError, KeyError) as error:
+        entry.update(status="error", reason=str(error))
+
+
 def batch(reference: Path, donor: Path, args, emit=None) -> dict:
     refs, unknown_ref = index_episodes(reference)
     donors, unknown_donor = index_episodes(donor)
     align_seasons(refs, donors)
     interactive = getattr(args, "interactive", False) and sys.stdin.isatty()
-    episodes = []
+    episodes, pairs = [], []
     for season, number in sorted(refs.keys() | donors.keys()):
         key = (season, number)
         name = f"S{season:02d}E{number:02d}"
@@ -146,57 +168,100 @@ def batch(reference: Path, donor: Path, args, emit=None) -> dict:
                                 "in a terminal to choose, or move the extras out.")
             episodes.append(entry)
             continue
-        try:
-            gap = duration_gap(picks["reference"], picks["donor"])
-            if gap:
-                entry.update(status="mismatch", reason=gap)
-            else:
-                if emit is not None:
-                    emit(f"Analyzing {name}")
-                result = analyze(picks["reference"], picks["donor"], args, emit=emit)
-                entry.update(status=result["status"], report=result)
-        except (OSError, ValueError, KeyError) as error:
-            entry.update(status="error", reason=str(error))
+        pairs.append((entry, picks))
         episodes.append(entry)
+    # Every file is chosen before the work starts, so prompts never mix with progress.
+    with ThreadPoolExecutor(getattr(args, "jobs", 1)) as pool:
+        list(pool.map(lambda pair: analyze_pair(*pair, args, emit), pairs))
     return {"version": 1, "episodes": episodes,
             "unrecognized": {"reference": unknown_ref, "donor": unknown_donor}}
 
 
-def print_batch(result: dict) -> None:
-    def ms(value):
-        return f"{value:+.1f}" if value is not None else "-"
+def estimate_lines(report: dict) -> list[str]:
+    """Describe the best-guess delay of a result that needs review."""
+    estimate = report.get("estimate")
+    if not estimate:
+        return []
+    line = f"Estimated delay {report['candidate_delay_ms']:+d} ms"
+    if estimate["dub_checked"]:
+        line += f" (fits {estimate['share']:.0%} of matched sounds)"
+    else:
+        line += " (from the comparison track; the selected track could not be checked)"
+    lines = [line + ". Check it by ear."]
+    for other in estimate["alternatives"]:
+        spots = ", ".join(f"{int(t // 60):02d}:{int(t % 60):02d}" for t in other["donor_times_s"][:3])
+        lines.append(f"Other sounds fit {other['delay_ms']:+d} ms ({other['share']:.0%}), "
+                     f"for example at {spots} in the donor.")
+    return lines
 
-    print(f"{'Episode':<10} {'Status':<13} {'Scan':<6} {'Picture ms':>11} {'Extra audio ms':>15} "
-          f"{'Delay ms':>9} {'Verify':<12}  Lead-in")
-    for entry in result["episodes"]:
+
+def status_label(entry: dict) -> str:
+    if entry["status"] == "needs_review":
+        return "REVIEW"
+    if entry.get("report", {}).get("minor_shifts"):
+        return "ready (minor shifts)"
+    return entry["status"]
+
+
+def notes(report: dict) -> str:
+    parts = [lead_in_note(report)]
+    if "minor_shifts" in report:
+        shift = report["minor_shifts"]
+        parts.append(f"{shift['share']:.0%} of sounds are up to {shift['largest_ms']:.0f} ms off")
+    return "; ".join(part for part in parts if part)
+
+
+def lead_in_note(report: dict) -> str:
+    lead = report.get("lead_in")
+    if not lead:
+        return ""
+    shifted = lead.get("shifted_first_packet_ms")
+    if shifted is None:
+        return "start of track unknown"
+    if shifted >= 0:
+        return ""
+    state = "silent" if lead.get("quiet") else lead.get("accepted", "not silent, check opening")
+    return f"drops first {-shifted:.0f} ms ({state})"
+
+
+def print_batch(result: dict) -> None:
+    episodes = result["episodes"]
+    labels = [status_label(entry) for entry in episodes]
+    width = max(map(len, [*labels, "Status"]))
+    print(f"{'Episode':<8}  {'Status':<{width}}  {'Delay ms':>8}  {'Extracted ms':>12}  {'Verify':<12}  Notes")
+    for entry, status in zip(episodes, labels):
         report = entry.get("report", {})
-        picture = report.get("findings", {}).get("video", {}).get("lag_ms")
-        extra = report.get("audio_lag_beyond_picture_ms")
-        scan = report.get("scan", {}).get("mode", "-")
-        delay = report.get("candidate_delay_ms")
-        lead = report.get("lead_in", {})
-        shifted = lead.get("shifted_first_packet_ms")
-        warning = ""
-        if shifted is not None and shifted < 0:
-            accepted = {"silent": "silent", "verified": "verified"}.get(lead.get("accepted"), "check opening")
-            warning = f"drops {-shifted:.0f} ms ({accepted})"
-        if lead and shifted is None:
-            warning = "unknown"
-        display = f"{delay:+d}" if delay is not None else "-"
+        review = entry["status"] == "needs_review"
+
+        def ms(value):
+            return "-" if value is None else f"{'~' if review else ''}{value:+d}"
+
         verified = report.get("verification", {}).get("status", "-")
-        print(f"{entry['episode']:<10} {entry['status']:<13} {scan:<6} "
-              f"{ms(picture):>11} {ms(extra):>15} {display:>9} {verified:<12}  {warning}")
+        print(f"{entry['episode']:<8}  {status:<{width}}  {ms(report.get('candidate_delay_ms')):>8}  "
+              f"{ms(report.get('extracted_delay_ms')):>12}  {verified:<12}  {notes(report)}".rstrip())
         for side, choice in entry.get("selection", {}).items():
             if choice["picked"]:
                 how = "chosen by you" if choice["method"] == "interactive" else "closest name to the season"
-                print(f"  {side.capitalize()}: {Path(choice['picked']).name} ({how})")
+                print(f"    {side.capitalize()}: {Path(choice['picked']).name} ({how})")
             else:
                 for candidate in choice["candidates"]:
-                    print(f"  {side.capitalize()} candidate: {Path(candidate['path']).name} "
+                    print(f"    {side.capitalize()} candidate: {Path(candidate['path']).name} "
                           f"(name score {candidate['name_score']})")
         reason = entry.get("reason") or report.get("reason")
         if reason and entry["status"] != "ready":
-            print(f"  {reason}")
+            print(f"    {reason}")
+        if review:
+            for line in estimate_lines(report):
+                print(f"    {line}")
     for side, items in result["unrecognized"].items():
         for path in items:
             print(f"Skipped {side} without a unique episode number: {path}")
+    if not episodes:
+        return
+    counts = Counter(entry["status"] for entry in episodes)
+    print("\n" + ", ".join(f"{count} {status.replace('_', ' ')}" for status, count in counts.items()))
+    print("Delay ms:      for the track inside the donor MKV. Enter it in MKVToolNix.")
+    print("Extracted ms:  for the same track saved as its own raw file.")
+    if any(entry["status"] == "needs_review" and "candidate_delay_ms" in entry.get("report", {})
+           for entry in episodes):
+        print("~              estimate, check it by ear.")

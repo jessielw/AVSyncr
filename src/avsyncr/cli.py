@@ -6,7 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .analysis import analyze
-from .batch import batch, print_batch
+from .batch import batch, estimate_lines, print_batch
 from .prepare import prepare
 
 
@@ -14,7 +14,8 @@ def print_verification(result: dict) -> None:
     status = result["status"]
     if status == "passed":
         print(f"Verified: test mux matches the reference in {result['inliers']}/"
-              f"{result['matched_windows']} windows (median {result['median_residual_ms']:+.1f} ms)")
+              f"{result['matched_windows']} windows within {result['tolerance_ms']} ms "
+              f"(median {result['median_residual_ms']:+.1f} ms)")
         return
     print(f"Verification {status.upper()}: {result.get('reason', '')}")
     for item in result.get("outliers", []):
@@ -56,6 +57,10 @@ def main() -> None:
                              help="FFmpeg hardware decoder, such as d3d11va or auto (default: none)")
     season.add_argument("--interactive", action="store_true",
                         help="Ask which file to use when several look alike (terminal only)")
+    season.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="Analyze N episodes at the same time (default: 1)")
+    season.add_argument("--save", type=Path, metavar="FILE.json",
+                        help="Also write the JSON report to a file, replacing an existing one")
     edit = commands.add_parser("prepare", help="Run a verified physical edit from a JSON report")
     edit.add_argument("report", type=Path)
     edit.add_argument("--output", type=Path, required=True)
@@ -66,12 +71,20 @@ def main() -> None:
         if args.command in {"analyze", "batch"}:
             if args.channel < 0:
                 raise ValueError("Channel must be nonnegative")
+            if args.command == "batch":
+                if args.jobs < 1:
+                    raise ValueError("--jobs must be at least 1")
+                # Checked first, so a long batch cannot end with nowhere to write.
+                if args.save and (args.save.suffix.lower() != ".json" or not args.save.resolve().parent.is_dir()):
+                    raise ValueError("--save needs a .json file in an existing folder")
             def progress(message: str) -> None:
                 print(message, file=sys.stderr, flush=True)
 
             execute = analyze if args.command == "analyze" else batch
             result = execute(args.reference.resolve(), args.donor.resolve(), args,
                              emit=None if args.quiet else progress)
+            if args.command == "batch" and args.save:
+                args.save.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         else:
             result = prepare(args.report.resolve(), args.output.resolve())
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
@@ -110,6 +123,13 @@ def main() -> None:
             print(f"Donor MKV review points: {', '.join(spots)}")
         if result["status"] == "needs_review" and "candidate_delay_ms" in result:
             print(f"Candidate MKVToolNix delay for the original donor: {result['candidate_delay_ms']:+d} ms")
+            for line in estimate_lines(result):
+                print(f"  {line}")
+        if "minor_shifts" in result:
+            shift = result["minor_shifts"]
+            print(f"Minor shifts: {shift['share']:.0%} of matched sounds are up to {shift['largest_ms']:.0f} ms off")
+        if result.get("extracted_delay_ms") is not None:
+            print(f"Delay for the raw extracted donor track: {result['extracted_delay_ms']:+d} ms")
         method = (result.get("recommendation") or {}).get("method")
         if "lead_in" in result and method not in {"eac3to", "flac"}:
             shifted = result["lead_in"]["shifted_first_packet_ms"]

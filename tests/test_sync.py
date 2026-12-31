@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import shutil
 import subprocess
@@ -10,8 +12,8 @@ from pathlib import Path
 import numpy as np
 
 from avsyncr import media
-from avsyncr.analysis import analyze, classify, refine_jump
-from avsyncr.batch import batch, choose, episode_of, index_episodes
+from avsyncr.analysis import analyze, classify, estimate_review_delay, refine_jump, summarize_dense
+from avsyncr.batch import batch, choose, episode_of, index_episodes, print_batch
 from avsyncr.prepare import prepare
 from avsyncr.verify import verify
 
@@ -69,6 +71,37 @@ class TimingTests(unittest.TestCase):
         lags[-1], lags[3], lags[4] = .0017, .186, .186
         self.assertNotEqual(classify(times, lags)[0], "constant")
 
+    def test_dense_scan_accepts_jitter_and_rejects_shifted_sections(self):
+        times = np.arange(0, 1200, 10.)
+        jitter = np.where(np.arange(120) % 3, .0058, .0005)
+        steady = summarize_dense(times, jitter, 0., 1200.)
+        self.assertEqual(steady["type"], "constant")
+        self.assertAlmostEqual(steady["lag_ms"], 5.8, places=3)
+        shifted = jitter.copy()
+        shifted[-10:] += .2
+        self.assertEqual(summarize_dense(times, shifted, 0., 1200.)["type"], "ambiguous")
+        self.assertIsNone(summarize_dense(times[:20], jitter[:20], 0., 1200.))
+
+    def test_dense_scan_limits_minor_shifts(self):
+        times = np.arange(0, 1200, 10.)
+        lags = np.where(np.arange(120) % 4, .230, .250)
+        found = summarize_dense(times, lags, 0., 1200.)
+        self.assertEqual(found["type"], "minor_shifts")
+        self.assertAlmostEqual(found["largest_shift_ms"], 20, places=3)
+        lags[50:53] = .300
+        self.assertEqual(summarize_dense(times, lags, 0., 1200.)["type"], "ambiguous")
+
+    def test_review_reports_the_dominant_delay(self):
+        times = np.arange(0, 1200, 10.)
+        lags = np.where(np.arange(120) % 4, .230, .270)
+        dub = summarize_dense(times, lags, 0., 1200.)
+        self.assertEqual(dub["type"], "ambiguous")
+        report = {"findings": {"audio": {"type": "constant", "lag_ms": -81.3}, "dub": dub}}
+        estimate_review_delay(report, [])
+        self.assertEqual(report["candidate_delay_ms"], -149)
+        self.assertEqual(report["estimate"]["share"], .75)
+        self.assertEqual(report["estimate"]["alternatives"][0]["delay_ms"], -189)
+
     def test_refine_cut_between_windows(self):
         finding = {"between_s": [60., 90.], "before_lag_ms": 0., "after_lag_ms": 200.}
         refine_jump(finding, lambda at: (0. if at < 71.2 else .2, .9), 1.)
@@ -124,12 +157,14 @@ class IntegrationTests(unittest.TestCase):
         result = self.analyze(self.base, late)
         self.assertEqual(result["status"], "ready", result)
         self.assertAlmostEqual(result["recommendation"]["delay_ms"], -275, delta=2)
+        self.assertAlmostEqual(result["extracted_delay_ms"], 64, delta=2)
         late_reference = self.root / "late-ref.mkv"
         ffmpeg("-i", self.base, "-map", "0", "-c", "copy", "-output_ts_offset", "0.275",
                late_reference)
         result = self.analyze(late_reference, donor)
         self.assertEqual(result["status"], "ready", result)
         self.assertAlmostEqual(result["recommendation"]["delay_ms"], 275, delta=2)
+        self.assertAlmostEqual(result["extracted_delay_ms"], 339, delta=2)
 
     def test_disagreement_requires_review(self):
         donor = self.donor("conflict", offset=5.006, japanese_delay=True, lead_ms=0)
@@ -189,6 +224,48 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(full["scan"]["mode"], "full")
         self.assertAlmostEqual(result["candidate_delay_ms"], full["candidate_delay_ms"], delta=1)
 
+    @unittest.skipUnless(shutil.which("mkvmerge"), "MKVToolNix required")
+    def test_minor_shifts_need_verification(self):
+        reference = self.root / "minor-ref.mkv"
+        donor = self.root / "minor-donor.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=96x54:r=12:d=126,noise=alls=100:allf=t+u:all_seed=11",
+               "-f", "lavfi", "-i", "anoisesrc=sample_rate=48000:duration=126:seed=5",
+               "-metadata:s:a:0", "language=jpn", "-c:v", "libx264", "-preset", "ultrafast",
+               "-g", 24, "-c:a", "flac", reference)
+        ffmpeg("-i", reference, "-filter_complex",
+               "[0:a]asplit=3[a][b][c];[a]atrim=0:50,asetpts=PTS-STARTPTS[x];"
+               "[b]atrim=49.98:89.98,asetpts=PTS-STARTPTS[y];[c]atrim=90:126,asetpts=PTS-STARTPTS[z];"
+               "[x][y][z]concat=n=3:v=0:a=1[eng]",
+               "-map", "0:v", "-map", "0:a", "-map", "[eng]", "-c:v", "copy", "-c:a", "flac",
+               "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=eng", donor)
+        result = self.analyze(reference, donor)
+        self.assertEqual(result["status"], "ready", result)
+        self.assertAlmostEqual(result["minor_shifts"]["largest_ms"], 20, delta=1)
+        self.assertAlmostEqual(result["recommendation"]["delay_ms"], 0, delta=1)
+        self.assertEqual(result["verification"]["tolerance_ms"], 25)
+        self.assertNotIn("reason", result)
+        unverified = self.analyze(reference, donor, skip_verify=True)
+        self.assertEqual(unverified["status"], "needs_review")
+        self.assertAlmostEqual(unverified["candidate_delay_ms"], 0, delta=1)
+
+    def test_batch_saves_report_and_checks_path_first(self):
+        ref, dub = (self.root / name for name in ("save-ref", "save-donor"))
+        ref.mkdir()
+        dub.mkdir()
+        shutil.copyfile(self.base, ref / "Show.S01E01.mkv")
+        shutil.copyfile(self.donor("save"), dub / "Show.S01E01.mkv")
+        command = [sys.executable, "-c", "from avsyncr import main; main()",
+                   "batch", str(ref), str(dub), "--quiet", "--save"]
+        output = self.root / "delays.json"
+        done = subprocess.run([*command, str(output)], capture_output=True, text=True, check=True)
+        self.assertIn("Extracted ms", done.stdout)
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(saved["episodes"][0]["report"]["candidate_delay_ms"], 0)
+        for bad in (dub / "Show.S01E01.mkv", self.root / "missing" / "delays.json"):
+            failed = subprocess.run([*command, str(bad)], capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("--save needs", failed.stderr)
+
     def test_quick_falls_back_and_unsupported_hardware_retries(self):
         result = self.analyze(self.base, self.donor("fallback"), quick=True, hwaccel="invalid-test-backend")
         self.assertEqual(result["status"], "ready", result)
@@ -201,14 +278,24 @@ class IntegrationTests(unittest.TestCase):
         dub.mkdir()
         shutil.copyfile(self.base, ref / "Show.S01E01.mkv")
         shutil.copyfile(self.donor("batch"), dub / "Show.S01E01.mkv")
+        shutil.copyfile(self.base, ref / "Show.S01E05.mkv")
+        shutil.copyfile(dub / "Show.S01E01.mkv", dub / "Show.S01E05.mkv")
         (ref / "Show.S01E02.mkv").touch()
         (dub / "Show.S01E02.A.mkv").touch()
         (dub / "Show.S01E02.B.mkv").touch()
         (dub / "Show.S01E03-E04.mkv").touch()
-        report = batch(ref, dub, options())
-        self.assertEqual([item["status"] for item in report["episodes"]], ["ready", "unpaired"])
+        messages = []
+        report = batch(ref, dub, options(jobs=2), emit=messages.append)
+        self.assertTrue(any(message.startswith("S01E05: ") for message in messages))
+        self.assertEqual([item["status"] for item in report["episodes"]], ["ready", "unpaired", "ready"])
         self.assertEqual(report["episodes"][0]["report"]["candidate_delay_ms"], 0)
         self.assertEqual(len(report["unrecognized"]["donor"]), 1)
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            print_batch(report)
+        row = next(line for line in text.getvalue().splitlines() if line.startswith("S01E01"))
+        self.assertEqual(row.split()[1:4], ["ready", "+0", "+64"])
+        self.assertIn("2 ready, 1 unpaired", text.getvalue())
 
     def test_different_content_is_named(self):
         other = self.root / "other-episode.mkv"
@@ -261,7 +348,8 @@ class IntegrationTests(unittest.TestCase):
                "-filter:a:1", "adelay=96:all=1,asetpts=PTS+256/48000/TB", donor)
         timestamp = self.analyze(self.base, donor)
         self.assertEqual(timestamp["status"], "ready", timestamp)
-        self.assertTrue(timestamp["lead_in"]["quiet"])
+        self.assertIs(timestamp["lead_in"]["quiet"], True)
+        json.dumps(timestamp, allow_nan=False)
         self.assertEqual(timestamp["lead_in"]["accepted"], "silent")
         loud_donor = self.root / "loud-lead.mkv"
         ffmpeg("-itsoffset", "0.3", "-i", self.base, "-f", "lavfi", "-i",
